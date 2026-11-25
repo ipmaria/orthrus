@@ -495,6 +495,17 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         sliced_hidden_states = hidden_states[:, slice_indices, :]
         logits = self.lm_head(sliced_hidden_states)
+        refine_k = getattr(self.config, "logits_fp32_topk", 0) or 0
+        if refine_k > 0 and not self.training and not torch.is_grad_enabled():
+            # Eval only: bf16 logits sit on a grid (step 0.25 for |logit| in [32, 64)), so
+            # two kernel paths (block verification vs one-token AR) round near-ties
+            # differently. Recompute the top-k candidates in fp32 from the same hidden
+            # state; the rest of the vocabulary keeps its (upcast) bf16 value.
+            top_ids = logits.topk(min(refine_k, logits.shape[-1]), dim=-1).indices   # [B, L, k]
+            rows = self.lm_head.weight[top_ids].float()                              # [B, L, k, H]
+            # Elementwise product + sum (not a matmul): never silently runs in TF32.
+            refined = (sliced_hidden_states.float().unsqueeze(-2) * rows).sum(-1)       # [B, L, k]
+            logits = logits.float().scatter(-1, top_ids, refined)
         
         return CausalLMOutputWithPast(
             logits=logits,
@@ -754,9 +765,61 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
                             diff_tokens[0], diff_probs[0], ar_probs[0], *noise_reveal)
                     )
                 elif temperature < 1e-5:
-                    matches = (diff_tokens == ar_tokens[:, :-1])
+                    accept_tol = getattr(self.config, "greedy_accept_tol", 0.0) or 0.0
+                    if accept_tol > 0:
+                        # Accept a draft token whose verifier logit is within accept_tol of
+                        # the verifier's max: bf16 cannot tell such near-ties apart.
+                        verify_logits = ar_outputs.logits[0, :-1].float()          # [D, V]
+                        draft_logit = verify_logits.gather(
+                            -1, diff_tokens[0].unsqueeze(-1)).squeeze(-1)        # [D]
+                        matches = (draft_logit >= verify_logits.max(dim=-1).values
+                                   - accept_tol).unsqueeze(0)
+                    else:
+                        matches = (diff_tokens == ar_tokens[:, :-1])
                     acceptance_len = matches.cumprod(dim=1).sum(dim=1)[0].item()
                     next_token = ar_tokens[:, acceptance_len]
+                    tolerant_log = getattr(self, "_tolerant_accepts", None)
+                    if tolerant_log is not None and acceptance_len > 0:
+                        # Accepted draft tokens that differ from the verifier's argmax.
+                        tolerant_log.append(int((diff_tokens[0, :acceptance_len]
+                                                 != ar_tokens[0, :acceptance_len]).sum()))
+                    details = getattr(self, "_tolerant_details", None)              # <<< НОВОЕ
+                    if details is not None and acceptance_len > 0:                  # <<< НОВОЕ
+                        verify_logits = ar_outputs.logits[0, :acceptance_len].float()   # [A, V]
+                        differs = (diff_tokens[0, :acceptance_len]
+                                   != ar_tokens[0, :acceptance_len]).nonzero().flatten().tolist()
+                        for i in differs:
+                            vals, ids = verify_logits[i].topk(5)
+                            draft_tok = int(diff_tokens[0, i])
+                            details.append((
+                                start_idx + 1 + i,                  # абсолютная позиция токена
+                                draft_tok,
+                                int(ar_tokens[0, i]),               # argmax верификатора
+                                float(verify_logits[i, draft_tok]),  # логит токена драфтера
+                                vals.tolist(), ids.tolist(),
+                            ))   
+
+                    cycle_log = getattr(self, "_draft_cycles", None)
+                    if cycle_log is not None:
+                        num_draft = diff_tokens.shape[1]
+                        record = {
+                            "pos": start_idx + 1,                       # позиция 1-го токена драфта
+                            "draft": diff_tokens[0].tolist(),           # что предложил драфтер
+                            "verify": ar_tokens[0, :num_draft].tolist(),  # argmax верификатора там же
+                            "accepted": int(acceptance_len),
+                        }
+                        if acceptance_len < num_draft:                  # была ошибка
+                            j = int(acceptance_len)
+                            row = ar_outputs.logits[0, j].float()
+                            draft_tok = int(diff_tokens[0, j])
+                            vals, ids = row.topk(5)
+                            record["reject"] = {
+                                "draft_logit": float(row[draft_tok]),
+                                "draft_rank": int((row > row[draft_tok]).sum()) + 1,  # место у верификатора
+                                "top_vals": vals.tolist(),
+                                "top_ids": ids.tolist(),
+                            }
+                        cycle_log.append(record)                                                  
                 else:
                     for i in range(diff_tokens.shape[1]):
                         q_prob = diff_probs[0, i, diff_tokens[0, i]]
@@ -773,6 +836,27 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
                         next_token = torch.multinomial(residual / residual_sum if residual_sum > 1e-5 else p_dist, 1)
                     else:
                         next_token = torch.multinomial(p_dist, 1)
+                
+                    cycle_log = getattr(self, "_draft_cycles", None)                   # <<< НОВОЕ
+                    if cycle_log is not None and diff_tokens.shape[1] > 0:
+                        num_draft = diff_tokens.shape[1]
+                        idx = torch.arange(num_draft, device=device)
+                        draft = diff_tokens[0]
+                        record = {
+                            "pos": start_idx + 1,
+                            "draft": draft.tolist(),
+                            "accepted": int(acceptance_len),
+                            "p": ar_probs[0, idx, draft].tolist(),     # вероятность у верификатора
+                            "q": diff_probs[0, idx, draft].tolist(),   # вероятность у драфтера
+                            "next": int(next_token.reshape(-1)[0]),    # что выбрано взамен
+                        }
+                        if acceptance_len < num_draft:
+                            j = int(acceptance_len)
+                            pv, pi = ar_probs[0, j].topk(5)
+                            qv, qi = diff_probs[0, j].topk(5)
+                            record["reject"] = {"p_top": pv.tolist(), "p_ids": pi.tolist(),
+                                                "q_top": qv.tolist(), "q_ids": qi.tolist()}
+                        cycle_log.append(record)                                       # <<< конец нового                        
 
             acceptance_log = getattr(self, "_acceptance_log", None)
             if acceptance_log is not None and diff_len > 1:

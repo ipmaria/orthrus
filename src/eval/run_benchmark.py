@@ -74,21 +74,126 @@ def evaluate_task(model, tokenizer, task, args) -> dict:
                                     top_p=args.top_p)
 
     model._acceptance_log = []          # (accepted, drafted) per cycle, from generate()
+    model._tolerant_accepts = []        # T = 0: accepted tokens != verifier argmax, per cycle
     for index, row in enumerate(rows):
         prompt = task.build_prompt(row)
         input_ids = build_input_ids(
             tokenizer, prompt, enable_thinking=args.enable_thinking
         ).to(model.device)
+        print("input_ids: ", input_ids)
+        print(tokenizer.decode(input_ids[0, :], skip_special_tokens=False))
         prompt_len = input_ids.shape[1]
 
+        model._tolerant_details = [] if args.debug_cycles else None
+        model._draft_cycles = [] if args.debug_cycles else None
         output_ids, passes, seconds = generate_orthrus(
             model, input_ids, max_new_tokens,
             temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
             num_drafts=args.num_drafts,
         )
+        
+        print(tokenizer.decode(output_ids[0, prompt_len:256], skip_special_tokens=False))
         orthrus_tokens = output_ids.shape[1] - prompt_len
         orthrus_stats.add(orthrus_tokens, passes, seconds)
         orthrus_text = completion_text(tokenizer, output_ids, prompt_len)
+
+        if args.debug_cycles:
+            for pos, draft_tok, ver_tok, draft_logit, vals, ids in model._tolerant_details:
+                print("позиция:", pos - prompt_len)
+                for v, t in zip(vals, ids):
+                    print(f"  {v:10.4f}  {t:6d}  {tokenizer.decode([t])!r}")
+                print("margin top1-top2:", vals[0] - vals[1])
+                print("отставание драфта от max:", vals[0] - draft_logit)
+                print("драфтер выбрал:", draft_tok, repr(tokenizer.decode([draft_tok])),
+                      " верификатор argmax:", ver_tok, repr(tokenizer.decode([ver_tok])))
+            model._tolerant_details = None       
+
+            dec = lambda t: repr(tokenizer.decode([t]))
+            out = output_ids[0].tolist()            # итоговый текст Orthrus (для поиска сдвигов)
+
+            # счётчики для T = 0
+            ranks, lags = [], []
+            # счётчики для T = 1
+            rejects = bad_luck = real_err = between = 0
+            confident_wrong = tail_sample = 0
+            # пропуски / дубли (для обеих температур)
+            skips = dups = 0
+
+            for c, rec in enumerate(model._draft_cycles):
+                a, n = rec["accepted"], len(rec["draft"])
+                if args.debug_cycles:
+                    print(f"\nцикл {c}, позиция {rec['pos'] - prompt_len} | принято {a} из {n}")
+
+                if "p" in rec:                                         # ---- T > 0 ----
+                    parts = [f"{dec(rec['draft'][i])}(p {rec['p'][i]:.2f} q {rec['q'][i]:.2f})"
+                             for i in range(n)]
+                    if a < n:
+                        parts.insert(a + 1, "||")   # граница: дальше — после отклонённого слова
+                    print("  драфт: " + " ".join(parts))
+                    if "reject" in rec:
+                        r, p, q = rec["reject"], rec["p"][a], rec["q"][a]
+                        if args.debug_cycles:
+                            print(f"  отклонено {a + 1}-е: {dec(rec['draft'][a])} p={p:.3f} q={q:.3f} "
+                                f"→ шанс принять {min(1.0, p / max(q, 1e-8)):.3f}; "
+                                f"взамен {dec(rec['next'])}")
+                            print("  верификатор топ-5: " + ", ".join(
+                                f"{dec(t)} {v:.2f}" for t, v in zip(r["p_ids"], r["p_top"])))
+                            print("  драфтер топ-5:     " + ", ".join(
+                                f"{dec(t)} {v:.2f}" for t, v in zip(r["q_ids"], r["q_top"])))
+                        rejects += 1
+                        if p >= 0.1:
+                            bad_luck += 1
+                        elif p < 0.01:
+                            real_err += 1
+                            if q >= 0.5:
+                                confident_wrong += 1
+                            elif q < 0.1:
+                                tail_sample += 1
+                        else:
+                            between += 1
+
+                else:   
+                    if args.debug_cycles:                                               # ---- T = 0 ----
+                        print("  драфт:       " + " ".join(dec(t) for t in rec["draft"]))
+                        print("  верификатор: " + " ".join(dec(t) for t in rec["verify"][:a + 1]))
+                    if "reject" in rec:
+                        r = rec["reject"]
+                        lag = r["top_vals"][0] - r["draft_logit"]
+                        ranks.append(r["draft_rank"])
+                        lags.append(lag)
+                        if args.debug_cycles:
+                            print(f"  ошибка на {a + 1}-м токене: драфт {dec(rec['draft'][a])} "
+                                f"(логит {r['draft_logit']:.2f}, место {r['draft_rank']}), "
+                                f"верификатор {dec(r['top_ids'][0])} ({r['top_vals'][0]:.2f}), "
+                                f"отставание {lag:.2f}")
+                            print("  топ-5 верификатора: " + ", ".join(
+                                f"{dec(t)} {v:.2f}" for t, v in zip(r["top_ids"], r["top_vals"])))
+
+                # пропуск / дубль: совпадает ли отклонённое слово с соседним словом итогового текста
+                if "reject" in rec:
+                    k = rec["pos"] + a              # абсолютная позиция отклонённого слова
+                    tok = rec["draft"][a]
+                    if k + 1 < len(out) and tok == out[k + 1]:
+                        skips += 1
+                    elif k - 1 >= 0 and tok == out[k - 1]:
+                        dups += 1
+
+            # ---- итоги ----
+            if ranks:
+                print(f"\nошибок: {len(ranks)} | драфт был 2-м у верификатора: "
+                      f"{sum(x == 2 for x in ranks)} | в топ-5: {sum(x <= 5 for x in ranks)} | "
+                      f"дальше топ-5: {sum(x > 5 for x in ranks)} | "
+                      f"отставание ≤ 0.25: {sum(l <= 0.25 for l in lags)}")
+            if rejects:
+                print(f"\nотклонений: {rejects} | неудачный жребий (p ≥ 0.1): {bad_luck} | "
+                      f"настоящая ошибка (p < 0.01): {real_err} "
+                      f"(из них уверенно неверно, q ≥ 0.5: {confident_wrong}; "
+                      f"редкое слово, q < 0.1: {tail_sample}) | между: {between}")
+            total_rejects = len(ranks) + rejects
+            if total_rejects:
+                print(f"сдвиги среди отклонений: пропуск {skips}, дубль {dups} "
+                      f"из {total_rejects} ({(skips + dups) / total_rejects:.1%})")
+            model._draft_cycles = None
 
         baseline_text = None
         if not args.no_baseline:
@@ -97,8 +202,26 @@ def evaluate_task(model, tokenizer, task, args) -> dict:
                 temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
                 eos_token_id=eos_token_id,
             )
+            print(tokenizer.decode(base_ids[0, prompt_len:256], skip_special_tokens=False))
             baseline_stats.add(base_ids.shape[1] - prompt_len, base_passes, base_seconds)
             baseline_text = completion_text(tokenizer, base_ids, prompt_len)
+
+
+            if args.debug_cycles:
+                a = output_ids[0, prompt_len:].tolist()
+                b = base_ids[0, prompt_len:].tolist()
+                i = next(k for k, (x, y) in enumerate(zip(a, b)) if x != y)  # первый разный токен
+
+                common = output_ids[:, :prompt_len + i]
+                with torch.inference_mode():
+                    out = model(input_ids=common, use_cache=False)
+                logits = out.logits[0, -1].float()
+                vals, idxs = logits.topk(5)
+                print("позиция:", i)
+                for v, t in zip(vals.tolist(), idxs.tolist()):
+                    print(f"  {v:10.4f}  {t:6d}  {tokenizer.decode([t])!r}")
+                print("margin top1-top2:", (vals[0] - vals[1]).item())
+                print("orthrus выбрал:", a[i], " baseline выбрал:", b[i])
 
             if args.temperature < 1e-5:
                 a = output_ids[0, prompt_len:].tolist()
@@ -146,6 +269,14 @@ def evaluate_task(model, tokenizer, task, args) -> dict:
     }
     cycles = [(a, d) for a, d in model._acceptance_log]
     model._acceptance_log = None
+    tolerant = sum(model._tolerant_accepts)
+    model._tolerant_accepts = None
+    if args.temperature < 1e-5 and args.greedy_accept_tol > 0:
+        accepted = sum(a for a, _ in cycles)
+        result["orthrus"]["greedy_accept_tol"] = args.greedy_accept_tol
+        result["orthrus"]["tolerant_accepts"] = tolerant
+        print(f"  accepted within tol {args.greedy_accept_tol} (not the verifier argmax): "
+              f"{tolerant}/{accepted} accepted draft tokens", flush=True)
     if cycles:
         # Survival curve P(L >= i | position i was drafted): where acceptance decays.
         max_depth = max(d for _, d in cycles)
@@ -226,6 +357,15 @@ def parse_args():
     p.add_argument("--dblast-category-temperature", type=float, default=None,
                    help="DBLAST checkpoints: override Z_T (paper: grid 0.0..1.4, chosen on "
                         "a held-out 10%% split per model and sampling regime).")
+    p.add_argument("--fp32-logits-topk", type=int, default=0,
+                   help="Recompute the top-K logits in fp32 from the final hidden state "
+                        "(Orthrus AND the AR baseline: it is in the model's forward), so "
+                        "bf16 rounding of the logits no longer splits near-ties. 0 = off "
+                        "(original bf16 logits). Suggested 8.")
+    p.add_argument("--greedy-accept-tol", type=float, default=0.0,
+                   help="T = 0 only: accept a draft token if its verifier logit is within "
+                        "this of the verifier's max logit (bf16 near-ties). 0 = exact "
+                        "match, the original rule. Applies to every method run here.")
     p.add_argument("--warmup-tokens", type=int, default=512,
                    help="Untimed warm-up generation before each task (0 disables).")
     p.add_argument("--greedy-branch-drafts", action="store_true",
@@ -252,6 +392,8 @@ def parse_args():
     p.add_argument("--output-dir", type=str, default="results")
     p.add_argument("--save-samples", action="store_true")
     p.add_argument("--verbose", action="store_true", default=True)
+    p.add_argument("--debug-cycles", action="store_true",
+                   help="Print per-cycle drafts / rejections and the near-tie details.")    
     p.add_argument("--log-every", type=int, default=25)
     args = p.parse_args()
     if (args.hf_path or args.hf_config) and len(args.tasks) > 1:
@@ -274,6 +416,8 @@ def main():
         model.config.dblast_num_categories = 1      # DBLAST's decoder with K = 1 (DFlash)
     if args.dblast_category_temperature is not None:
         model.config.dblast_category_temperature = args.dblast_category_temperature
+    model.config.greedy_accept_tol = args.greedy_accept_tol
+    model.config.logits_fp32_topk = args.fp32_logits_topk
     print(f"Loaded {args.model_dir} | block_size={model.config.block_size} | "
           f"device={model.device} | dtype={args.dtype}")
 

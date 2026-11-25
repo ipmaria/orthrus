@@ -167,6 +167,62 @@ def test_chunked_kl_matches_naive_reference():
     assert torch.allclose(got, expected, atol=1e-6), (got.item(), expected.item())
 
 
+def test_decay_weighted_kl_matches_naive_reference():
+    torch.manual_seed(0)
+    block_size, num_blocks, hidden_size, vocab = 4, 5, 8, 23
+    num_positions = block_size * num_blocks
+    gamma = 2.0
+    weight = torch.randn(vocab, hidden_size)
+    student = torch.randn(num_positions, hidden_size, requires_grad=True)
+    teacher = torch.randn(num_positions, hidden_size)
+    keep = torch.rand(num_positions) > 0.3
+
+    # Chunk size deliberately not a divisor of the block layout.
+    got = fused_linear_forward_kl(
+        weight, student, teacher, keep, chunk_size=5,
+        block_size=block_size, loss_decay_gamma=gamma,
+    )
+
+    offsets = torch.arange(num_positions) % block_size
+    w = torch.exp(-offsets.float() / gamma)[keep]
+    t_logprob = F.log_softmax(F.linear(teacher[keep], weight).float(), dim=-1)
+    s_logprob = F.log_softmax(F.linear(student[keep], weight).float(), dim=-1)
+    kl = (t_logprob.exp() * (t_logprob - s_logprob)).sum(-1)
+    expected = (kl * w).sum() / w.sum()
+    assert torch.allclose(got, expected, atol=1e-6), (got.item(), expected.item())
+
+
+def test_zero_decay_gamma_is_the_uniform_mean():
+    torch.manual_seed(0)
+    num_positions, hidden_size, vocab = 24, 8, 23
+    weight = torch.randn(vocab, hidden_size)
+    student = torch.randn(num_positions, hidden_size, requires_grad=True)
+    teacher = torch.randn(num_positions, hidden_size)
+    keep = torch.rand(num_positions) > 0.3
+
+    plain = fused_linear_forward_kl(weight, student, teacher, keep, chunk_size=5)
+    explicit_zero = fused_linear_forward_kl(
+        weight, student, teacher, keep, chunk_size=5,
+        block_size=4, loss_decay_gamma=0.0,
+    )
+    assert torch.allclose(plain, explicit_zero, atol=0.0)
+
+
+def test_decay_weighted_kl_requires_whole_blocks():
+    weight = torch.randn(23, 8)
+    student = torch.randn(10, 8, requires_grad=True)
+    teacher = torch.randn(10, 8)
+    keep = torch.ones(10, dtype=torch.bool)
+    for kwargs in (dict(loss_decay_gamma=2.0),            # no block_size
+                   dict(block_size=4, loss_decay_gamma=2.0)):  # 10 % 4 != 0
+        try:
+            fused_linear_forward_kl(weight, student, teacher, keep, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected a ValueError for {kwargs}")
+
+
 def test_kl_is_zero_when_views_agree():
     torch.manual_seed(0)
     hidden = torch.randn(16, 8)

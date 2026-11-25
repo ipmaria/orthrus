@@ -248,6 +248,7 @@ def compute_objective_loss(args, model, base_model, cfg, input_ids, assistant_ma
     if args.objective == "kl":
         loss = fused_linear_forward_kl(
             head_weight, student, teacher, keep_mask, chunk_size=args.loss_chunk_size,
+            block_size=block_size, loss_decay_gamma=args.kl_loss_decay_gamma,
         )
     elif args.objective == "accepted-length":
         loss = fused_linear_accepted_length(
@@ -475,6 +476,9 @@ def train(args):
         "streak": "stage-2 baseline: SpecDiff-2 streak distillation",
     }[args.objective]
     log_main(is_main, f"Objective | {args.objective.upper()}  ({objective_description})")
+    if args.objective == "kl" and args.kl_loss_decay_gamma > 0.0:
+        log_main(is_main, f"KL | exponential position decay (DFlash-style): "
+                          f"gamma={args.kl_loss_decay_gamma} | w_j = exp(-j / gamma)")
     if args.objective == "accepted-length":
         log_main(is_main, f"EAL | estimator={args.eal_estimator} | "
                           f"drafts/block={args.eal_num_drafts} | "
@@ -724,6 +728,11 @@ def parse_args():
                         "with --eal-temperature 0.7).")
     p.add_argument("--dblast-init-scale", type=float, default=0.01,
                    help="Expander init std x sqrt(hidden) (paper: unspecified).")
+    p.add_argument("--kl-loss-decay-gamma", type=float, default=0.0,
+                   help="kl only: DFlash-style exponential weighting of in-block "
+                        "offsets, w_j = exp(-j / gamma), so early block positions "
+                        "dominate the loss (DFlash uses gamma = 4 at block size 8, "
+                        "~K/2 in general). 0 = uniform mean, the paper default.")
     p.add_argument("--lk-eta", type=float, default=3.0,
                    help="lk-hybrid: lambda_j = exp(-eta * mean acceptance at offset j).")
     p.add_argument("--lk-gamma", type=float, default=0.8,
@@ -794,6 +803,10 @@ def parse_args():
         raise ValueError("--micro-batch-size must be > 0.")
     if not 0.0 < args.eal_temperature < float("inf"):
         raise ValueError("--eal-temperature must be finite and positive.")
+    if args.kl_loss_decay_gamma < 0.0:
+        raise ValueError("--kl-loss-decay-gamma must be >= 0 (0 disables the decay).")
+    if args.kl_loss_decay_gamma > 0.0 and args.objective != "kl":
+        raise ValueError("--kl-loss-decay-gamma only applies to --objective kl.")
     if args.causal_drafting and args.objective in ("noise-eal", *DBLAST_TRAIN_OBJECTIVES):
         raise ValueError("--causal-drafting is the control for plain stage-2 objectives.")
     if args.objective in DBLAST_TRAIN_OBJECTIVES and (

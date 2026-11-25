@@ -50,6 +50,8 @@ def fused_linear_forward_kl(
     teacher_hidden: torch.Tensor,
     keep_mask: torch.Tensor,
     chunk_size: int = 1024,
+    block_size: int | None = None,
+    loss_decay_gamma: float = 0.0,
 ) -> torch.Tensor:
     """Mean forward KL over supervised positions (Eq. 7).
 
@@ -61,6 +63,16 @@ def fused_linear_forward_kl(
         keep_mask: [N] bool; False at padding / non-assistant / invalid-anchor slots.
         chunk_size: positions per recomputed chunk. Peak activation memory is
             ~4 x chunk_size x vocab x 4 bytes.
+        block_size: diffusion block size K; required when `loss_decay_gamma > 0`.
+            Rows must form whole blocks laid out block-major (as returned by
+            `dual_pass_forward`), so row i sits at in-block offset i % K.
+        loss_decay_gamma: DFlash-style exponential decay over in-block offsets.
+            When > 0 the mean is weighted: offset j contributes with
+            w_j = exp(-j / gamma), so the early offsets -- the ones the verifier
+            reaches first -- dominate the loss (DFlash: gamma = 4 at block size 8,
+            i.e. roughly K/2). 0 disables the weighting and gives the uniform mean
+            of Eq. 7. The weighted mean is normalised by the sum of the kept
+            weights, so the loss scale matches the unweighted objective.
     """
     if student_hidden.shape != teacher_hidden.shape:
         raise ValueError(
@@ -69,7 +81,28 @@ def fused_linear_forward_kl(
         )
     if teacher_hidden.requires_grad:
         raise ValueError("teacher_hidden must be detached; the AR view is frozen.")
+    if loss_decay_gamma < 0.0:
+        raise ValueError("loss_decay_gamma must be >= 0 (0 disables the decay).")
 
+    position_weights = None
+    if loss_decay_gamma > 0.0:
+        if block_size is None or block_size < 2:
+            raise ValueError("block_size >= 2 is required when loss_decay_gamma > 0.")
+        if student_hidden.shape[0] % block_size != 0:
+            raise ValueError(
+                "the flattened supervision grid must contain whole blocks for the "
+                "position decay (row i must sit at in-block offset i % block_size)."
+            )
+        offsets = torch.arange(
+            student_hidden.shape[0], device=student_hidden.device
+        ) % block_size
+        position_weights = torch.exp(-offsets.to(torch.float32) / loss_decay_gamma)
+
+    weights = None
+    weight_total = None
+    if position_weights is not None:
+        weights = position_weights[keep_mask]
+        weight_total = weights.sum()
     student_hidden = student_hidden[keep_mask]
     teacher_hidden = teacher_hidden[keep_mask]
 
@@ -88,8 +121,13 @@ def fused_linear_forward_kl(
             teacher_hidden[start:stop],
             use_reentrant=False,
         )
-        total = total + chunk.sum()
-    return total / num_positions
+        if weights is None:
+            total = total + chunk.sum()
+        else:
+            total = total + (chunk * weights[start:stop]).sum()
+    if weights is None:
+        return total / num_positions
+    return total / weight_total
 
 
 def fused_linear_cross_entropy(
