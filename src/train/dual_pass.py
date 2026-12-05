@@ -360,3 +360,110 @@ def noise_conditioned_dual_pass(
         noise_features=features.reshape(batch_size, num_anchors * block_size, -1),
     ).hidden_states[0].reshape(-1, hidden_size)
     return student, log_target, valid, labels
+
+
+
+def late_noise_conditioned_dual_pass(
+    model,
+    input_ids: torch.Tensor,
+    anchors: torch.Tensor,
+    block_size: int,
+    mask_token_id: int,
+    lm_head_weight: torch.Tensor,
+    embed_weight: torch.Tensor,
+    top_m: int,
+    entropy_threshold: float = 0.0,
+    anchor_valid: torch.Tensor | None = None,
+    supervise_mask: torch.Tensor | None = None,
+    temperature: float = 1.0,
+    generator: torch.Generator | None = None,
+    chunk_size: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build LNR inputs with ONE frozen AR pass and ONE frozen diffusion pass.
+
+    Only the external late adapter receives gradients in the loss. Support and the
+    entropy gate are selected from the base proposal before posterior Gumbel noise is
+    drawn. Returns base diffusion hidden states, noise features, the gate, revealed
+    target log-probabilities, and labels, all flattened position-for-position.
+    """
+    if top_m < 1:
+        raise ValueError("top_m must be >= 1.")
+    batch_size, seq_len = input_ids.shape
+    num_anchors = anchors.shape[1]
+    block_ids, block_positions, causal_limit = build_diffusion_blocks(
+        input_ids, anchors, block_size, mask_token_id
+    )
+    with torch.no_grad():
+        ar_outputs = model(input_ids=input_ids, use_cache=True, logits_to_keep=1)
+        ar_hidden = ar_outputs.hidden_states[0].detach()
+        shared_cache = ar_outputs.past_key_values
+        proposal_hidden = model(
+            input_ids=block_ids, position_ids=block_positions,
+            past_key_values=shared_cache, use_cache=False, is_diffusion_pass=True,
+            causal_limit=causal_limit, ar_seq_len=seq_len, logits_to_keep=1,
+        ).hidden_states[0].detach()
+
+    hidden_size = ar_hidden.shape[-1]
+    offsets = torch.arange(block_size, device=input_ids.device)
+    positions = anchors.unsqueeze(-1) + offsets.reshape(1, 1, -1)
+    gather_index = positions.reshape(batch_size, -1, 1).expand(-1, -1, hidden_size)
+    teacher = torch.gather(ar_hidden, 1, gather_index).reshape(-1, hidden_size)
+    proposal = proposal_hidden.reshape(-1, hidden_size)
+    labels = block_local_labels(
+        input_ids, anchors, block_size,
+        supervise_mask=supervise_mask, anchor_valid=anchor_valid,
+    ).reshape(-1)
+    valid = labels != IGNORE_INDEX
+    safe_labels = labels.clamp_min(0)
+
+    from src.late_noise import select_support_and_gate
+    from src.noise_coupling import (
+        noise_features, posterior_gumbel_on_support, revealed_log_law_at, sample_gumbel,
+    )
+
+    num_positions = labels.shape[0]
+    log_target = torch.zeros(num_positions, dtype=torch.float32, device=input_ids.device)
+    features = torch.zeros(num_positions, 2 * hidden_size, dtype=embed_weight.dtype,
+                           device=input_ids.device)
+    reveal_mask = torch.zeros(num_positions, dtype=torch.bool, device=input_ids.device)
+    with torch.no_grad():
+        for start in range(0, num_positions, chunk_size):
+            stop = min(start + chunk_size, num_positions)
+            base_logits = F.linear(proposal[start:stop], lm_head_weight).float() / temperature
+            support, enabled = select_support_and_gate(
+                base_logits, top_m, entropy_threshold)
+            teacher_logprob = F.log_softmax(
+                F.linear(teacher[start:stop], lm_head_weight).float() / temperature, dim=-1
+            )
+            log_p_support = teacher_logprob.gather(-1, support)
+            label = safe_labels[start:stop]
+            log_p_label = teacher_logprob.gather(-1, label.unsqueeze(-1)).squeeze(-1)
+            in_support = support == label.unsqueeze(-1)
+            chunk_valid = valid[start:stop]
+            posterior = posterior_gumbel_on_support(log_p_support, in_support, generator)
+            prior = sample_gumbel(support.shape, generator=generator, device=support.device)
+            gumbel = torch.where(chunk_valid.unsqueeze(-1), posterior, prior)
+            reveal_mask[start:stop] = enabled
+            log_target[start:stop] = torch.where(
+                chunk_valid,
+                revealed_log_law_at(
+                    log_p_support, gumbel, log_p_label, in_support, reveal_mask=enabled),
+                torch.zeros_like(log_p_label),
+            )
+            chunk_features = noise_features(embed_weight, support, gumbel)
+            features[start:stop] = (
+                chunk_features * enabled.unsqueeze(-1).to(chunk_features.dtype)
+            ).to(features.dtype)
+
+    # The last block offset predicts nothing at inference: no feature and no reveal.
+    features = features.reshape(batch_size, num_anchors, block_size, -1)
+    features[:, :, -1] = 0
+    reveal_mask = reveal_mask.reshape(batch_size, num_anchors, block_size)
+    reveal_mask[:, :, -1] = False
+    return (
+        proposal,
+        features.reshape(num_positions, -1),
+        reveal_mask.reshape(num_positions),
+        log_target,
+        labels,
+    )

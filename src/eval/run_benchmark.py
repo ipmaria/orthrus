@@ -80,8 +80,8 @@ def evaluate_task(model, tokenizer, task, args) -> dict:
         input_ids = build_input_ids(
             tokenizer, prompt, enable_thinking=args.enable_thinking
         ).to(model.device)
-        print("input_ids: ", input_ids)
-        print(tokenizer.decode(input_ids[0, :], skip_special_tokens=False))
+        #print("input_ids: ", input_ids)
+        #print(tokenizer.decode(input_ids[0, :], skip_special_tokens=False))
         prompt_len = input_ids.shape[1]
 
         model._tolerant_details = [] if args.debug_cycles else None
@@ -92,7 +92,7 @@ def evaluate_task(model, tokenizer, task, args) -> dict:
             num_drafts=args.num_drafts,
         )
         
-        print(tokenizer.decode(output_ids[0, prompt_len:256], skip_special_tokens=False))
+        #print(tokenizer.decode(output_ids[0, prompt_len:256], skip_special_tokens=False))
         orthrus_tokens = output_ids.shape[1] - prompt_len
         orthrus_stats.add(orthrus_tokens, passes, seconds)
         orthrus_text = completion_text(tokenizer, output_ids, prompt_len)
@@ -202,7 +202,7 @@ def evaluate_task(model, tokenizer, task, args) -> dict:
                 temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
                 eos_token_id=eos_token_id,
             )
-            print(tokenizer.decode(base_ids[0, prompt_len:256], skip_special_tokens=False))
+            #print(tokenizer.decode(base_ids[0, prompt_len:256], skip_special_tokens=False))
             baseline_stats.add(base_ids.shape[1] - prompt_len, base_passes, base_seconds)
             baseline_text = completion_text(tokenizer, base_ids, prompt_len)
 

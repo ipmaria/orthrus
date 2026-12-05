@@ -1,0 +1,42 @@
+{
+  "task": "aime25",
+  "num_samples": 30,
+  "max_new_tokens": 16384,
+  "temperature": 0.0,
+  "block_size": 32,
+  "orthrus": {
+    "label": "orthrus",
+    "generated_tokens": 404583,
+    "forward_passes": 98838,
+    "seconds": 7053.722,
+    "num_samples": 30,
+    "tpf": 4.0934,
+    "tokens_per_second": 57.36,
+    "consensus_cycles": 49404.0,
+    "acceptance_length": 7.1893
+  },
+  "accuracy_orthrus": 0.1333,
+  "autoregressive": {
+    "label": "autoregressive",
+    "generated_tokens": 404583,
+    "forward_passes": 404583,
+    "seconds": 27343.496,
+    "num_samples": 30,
+    "tpf": 1.0,
+    "tokens_per_second": 14.8
+  },
+  "efficiency": {
+    "tpf_ar": 1.0,
+    "tpf_orthrus": 4.0934,
+    "tpf_ratio": 4.0934,
+    "wallclock_speedup": 3.8765,
+    "tokens_per_second_ar": 14.8,
+    "tokens_per_second_orthrus": 57.36
+  },
+  "accuracy_autoregressive": 0.1333,
+  "lossless": {
+    "identical": 30,
+    "mismatched": 0,
+    "exact_match_rate": 1.0
+  }
+}

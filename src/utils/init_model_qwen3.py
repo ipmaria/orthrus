@@ -38,6 +38,7 @@ DIFF_PARAM_SUFFIXES = (
     "q_proj_diff", "k_proj_diff", "v_proj_diff", "o_proj_diff",
     "q_norm_diff", "k_norm_diff",
     "noise_proj_diff",  # noise-conditioned drafting (only present when enabled)
+    "late_noise_in_diff", "late_noise_out_diff",  # Late Noise Reveal adapter
     "dblast_expander_diff", "dblast_prior_diff",  # DBLAST heads (only when enabled)
 )
 
@@ -110,8 +111,11 @@ def write_release_style_config(save_dir: Path) -> None:
     with open(config_path, "w") as handle:
         json.dump(config, handle, indent=2, sort_keys=True)
 
-    source = Path(__file__).resolve().parents[1] / "model.py"
-    shutil.copyfile(source, save_dir / REMOTE_CODE_FILENAME)
+    source_root = Path(__file__).resolve().parents[1]
+    shutil.copyfile(source_root / "model.py", save_dir / REMOTE_CODE_FILENAME)
+    # LNR remote-code checkpoints must be self-contained as well.
+    for filename in ("noise_coupling.py", "late_noise.py"):
+        shutil.copyfile(source_root / filename, save_dir / filename)
 
 
 def init_orthrus_qwen3(

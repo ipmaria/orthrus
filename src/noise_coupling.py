@@ -86,6 +86,7 @@ def revealed_log_law_at(
     gumbel_support: torch.Tensor,
     log_p_token: torch.Tensor,
     token_in_support: torch.Tensor,
+    reveal_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """log p(x | G_S) for one token x per row (training: x = the committed token).
 
@@ -99,11 +100,20 @@ def revealed_log_law_at(
     log_outside = (log_one_minus_w + log_p_token.float().clamp_min(_LOG_FLOOR)
                    - torch.log(p_out.clamp_min(_TINY)))
     log_inside = torch.where(is_best, log_w, torch.full_like(log_w, -float("inf")))
-    return torch.where(in_support, log_inside, log_outside)
+    conditioned = torch.where(in_support, log_inside, log_outside)
+    if reveal_mask is not None:
+        # Late Noise Reveal may disable conditioning independently at each position.
+        conditioned = torch.where(reveal_mask, conditioned, log_p_token.float())
+    return conditioned
 
 
-def revealed_law(p: torch.Tensor, support: torch.Tensor, gumbel_support: torch.Tensor) -> torch.Tensor:
-    """Full conditional law p(. | G_S): p [..., V], support [..., m] long, gumbel [..., m]."""
+def revealed_law(
+    p: torch.Tensor,
+    support: torch.Tensor,
+    gumbel_support: torch.Tensor,
+    reveal_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Full conditional law p(. | G_S), optionally gated per row by reveal_mask."""
     p = p.float()
     if support.shape[-1] == 0:          # nothing revealed: the plain target
         return p / p.sum(dim=-1, keepdim=True)
@@ -115,7 +125,11 @@ def revealed_law(p: torch.Tensor, support: torch.Tensor, gumbel_support: torch.T
     law = law * ((1.0 - w) / p_out.clamp_min(_TINY)).unsqueeze(-1)
     best_token = support.gather(-1, best_slot.unsqueeze(-1))
     law = law.scatter_add(-1, best_token, w.unsqueeze(-1))
-    return law / law.sum(dim=-1, keepdim=True)
+    law = law / law.sum(dim=-1, keepdim=True)
+    if reveal_mask is not None:
+        plain = p / p.sum(dim=-1, keepdim=True)
+        law = torch.where(reveal_mask.unsqueeze(-1), law, plain)
+    return law
 
 
 def noise_features(embed_weight: torch.Tensor, support: torch.Tensor,
@@ -141,6 +155,7 @@ def noise_conditioned_speculative_step(
     target_probs: torch.Tensor,
     support: torch.Tensor,
     gumbel_support: torch.Tensor,
+    reveal_mask: torch.Tensor | None = None,
 ) -> tuple[int, torch.Tensor]:
     """One verification round against the revealed laws (inference side).
 
@@ -149,7 +164,7 @@ def noise_conditioned_speculative_step(
     Returns (accepted, next_token [1]).
     """
     depth = draft_tokens.shape[0]
-    laws = revealed_law(target_probs[:depth], support, gumbel_support)
+    laws = revealed_law(target_probs[:depth], support, gumbel_support, reveal_mask)
     for i in range(depth):
         token = int(draft_tokens[i])
         q = draft_probs[i].float()

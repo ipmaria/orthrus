@@ -37,6 +37,13 @@ except ImportError:
         from . import noise_coupling
     except ImportError:
         noise_coupling = None
+try:
+    from src import late_noise
+except ImportError:
+    try:
+        from . import late_noise
+    except ImportError:
+        late_noise = None
 
 from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3RotaryEmbedding as OrthrusRotaryEmbedding,
@@ -66,7 +73,11 @@ def _flex_flash_backend_available() -> bool:
     forced = os.environ.get("ORTHRUS_FLEX_BACKEND")
     if forced:
         return forced.strip().upper() == "FLASH"
-    return importlib.util.find_spec("flash_attn.cute") is not None
+    try:
+        return importlib.util.find_spec("flash_attn.cute") is not None
+    except ModuleNotFoundError:
+        # find_spec("package.submodule") raises when the parent package is absent.
+        return False
 
 
 _FLEX_BACKEND = "FLASH" if _flex_flash_backend_available() else "TRITON"
@@ -414,6 +425,12 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
         if getattr(config, "noise_reveal_top_m", None):
             self.noise_proj_diff = nn.Linear(2 * config.hidden_size, config.hidden_size,
                                              bias=False)
+        # Late Noise Reveal: base diffusion logits are corrected after the final
+        # attention layer, so no second diffusion pass and no causal noise mask.
+        if getattr(config, "late_noise_reveal_top_m", None):
+            rank = config.late_noise_reveal_rank
+            self.late_noise_in_diff = nn.Linear(2 * config.hidden_size, rank, bias=False)
+            self.late_noise_out_diff = nn.Linear(rank, config.hidden_size, bias=False)
         # DBLAST heads (src/dblast.py): K category expanders (one fused linear, with
         # bias) and the category prior head on the block-anchor state.
         num_categories = getattr(config, "dblast_num_categories", None) or 1
@@ -426,6 +443,8 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
     def _init_weights(self, module):
         super()._init_weights(module)
         if module is getattr(self, "noise_proj_diff", None):
+            nn.init.zeros_(module.weight)
+        if module is getattr(self, "late_noise_out_diff", None):
             nn.init.zeros_(module.weight)
         if module is getattr(self, "dblast_expander_diff", None):
             scale = getattr(self.config, "dblast_init_scale", 0.01) / self.config.hidden_size ** 0.5
@@ -702,10 +721,40 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
                 )
                 noise_reveal = (support, gumbel)
 
+            late_noise_reveal = None
+            late_m = getattr(self.config, "late_noise_reveal_top_m", None)
+            if late_m and temperature >= 1e-5 and diff_len > 1:
+                if num_drafts > 1:
+                    raise ValueError("late noise decoding verifies one draft; use num_drafts=1.")
+                if noise_reveal is not None:
+                    raise ValueError("noise-eal and late-noise-eal cannot be combined.")
+                if late_noise is None or noise_coupling is None:
+                    raise ImportError("late noise decoding needs late_noise.py and noise_coupling.py.")
+                # Everything needed to choose support/gate comes from this SAME diffusion
+                # pass and is fixed before Gumbel noise is drawn.
+                base_logits = diff_outputs.logits[0, :-1]
+                support, reveal_mask = late_noise.select_support_and_gate(
+                    base_logits / temperature, late_m,
+                    self.config.late_noise_entropy_threshold,
+                )
+                gumbel = noise_coupling.sample_gumbel(support.shape, device=device)
+                features = noise_coupling.noise_features(
+                    self.model.embed_tokens.weight, support, gumbel)
+                features = features * reveal_mask.unsqueeze(-1).to(features.dtype)
+                corrected_logits = late_noise.apply_late_noise_to_logits(
+                    base_logits, features, reveal_mask,
+                    self.late_noise_in_diff.weight, self.late_noise_out_diff.weight,
+                    self.lm_head.weight,
+                )
+                # The last offset is not a draft position and keeps its base logits.
+                diff_outputs.logits = torch.cat(
+                    [corrected_logits.unsqueeze(0), diff_outputs.logits[:, -1:, :]], dim=1)
+                late_noise_reveal = (support, gumbel, reveal_mask)
+
             dblast_state = None
             dblast_k = getattr(self.config, "dblast_num_categories", None)
             if dblast_k and temperature >= 1e-5 and diff_len > 1:
-                if num_drafts > 1 or noise_reveal is not None:
+                if num_drafts > 1 or noise_reveal is not None or late_noise_reveal is not None:
                     raise ValueError("DBLAST decoding cannot be combined with tree or "
                                      "noise-conditioned decoding.")
                 # Greedy-branch decoder: per-branch argmax drafts, z ~ softmax(prior/Z_T).
@@ -763,6 +812,13 @@ class OrthrusLM(OrthrusPreTrainedModel, GenerationMixin):
                     acceptance_len, next_token = (
                         noise_coupling.noise_conditioned_speculative_step(
                             diff_tokens[0], diff_probs[0], ar_probs[0], *noise_reveal)
+                    )
+                elif late_noise_reveal is not None:
+                    # Gated rows use the plain target; revealed rows use p(.|G_S).
+                    acceptance_len, next_token = (
+                        noise_coupling.noise_conditioned_speculative_step(
+                            diff_tokens[0], diff_probs[0], ar_probs[0],
+                            *late_noise_reveal)
                     )
                 elif temperature < 1e-5:
                     accept_tol = getattr(self.config, "greedy_accept_tol", 0.0) or 0.0

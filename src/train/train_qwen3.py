@@ -62,7 +62,11 @@ from src.train.checkpoint import (
     save_checkpoint,
     save_final,
 )
-from src.train.dual_pass import dual_pass_forward, noise_conditioned_dual_pass
+from src.train.dual_pass import (
+    dual_pass_forward,
+    late_noise_conditioned_dual_pass,
+    noise_conditioned_dual_pass,
+)
 from src.train.loss_kl import (
     ACCEPTED_LENGTH_ESTIMATORS,
     BASELINE_OBJECTIVES,
@@ -73,6 +77,7 @@ from src.train.loss_kl import (
     fused_linear_cross_entropy,
     fused_linear_expected_rounds,
     fused_linear_forward_kl,
+    fused_linear_late_noise_target_path,
 )
 from src.utils.data_utils import create_packed_dataloader
 
@@ -98,7 +103,7 @@ from src.utils.logging import (
 )
 
 DBLAST_TRAIN_OBJECTIVES = ("dblast-al", "dblast-nll")
-STAGE_TWO_OBJECTIVES = ("accepted-length", "expected-rounds", "noise-eal",
+STAGE_TWO_OBJECTIVES = ("accepted-length", "expected-rounds", "noise-eal", "late-noise-eal",
                         *DBLAST_TRAIN_OBJECTIVES, *BASELINE_OBJECTIVES)
 
 try:
@@ -221,6 +226,24 @@ def compute_objective_loss(args, model, base_model, cfg, input_ids, assistant_ma
         loss = fused_linear_conditioned_target_path(
             head_weight, student, log_target, labels, block_size=block_size,
             chunk_size=args.loss_chunk_size, temperature=args.eal_temperature,
+        )
+        return loss, anchor_valid
+    if args.objective == "late-noise-eal":
+        student, features, enabled, log_target, labels = late_noise_conditioned_dual_pass(
+            model, input_ids=input_ids, anchors=anchors, block_size=block_size,
+            mask_token_id=cfg.mask_token_id, lm_head_weight=head_weight,
+            embed_weight=base_model.model.embed_tokens.weight,
+            top_m=args.late_noise_reveal_top_m,
+            entropy_threshold=args.late_noise_entropy_threshold,
+            anchor_valid=anchor_valid, supervise_mask=assistant_mask,
+            temperature=args.eal_temperature, generator=sample_gen,
+            chunk_size=args.loss_chunk_size,
+        )
+        loss = fused_linear_late_noise_target_path(
+            head_weight, student, features, enabled, log_target, labels,
+            base_model.late_noise_in_diff.weight, base_model.late_noise_out_diff.weight,
+            block_size=block_size, chunk_size=args.loss_chunk_size,
+            temperature=args.eal_temperature,
         )
         return loss, anchor_valid
 
@@ -368,6 +391,11 @@ def train(args):
     had_noise_projection = bool(getattr(cfg, "noise_reveal_top_m", None))
     if args.objective == "noise-eal":
         cfg.noise_reveal_top_m = args.noise_reveal_top_m
+    had_late_noise_adapter = bool(getattr(cfg, "late_noise_reveal_top_m", None))
+    if args.objective == "late-noise-eal":
+        cfg.late_noise_reveal_top_m = args.late_noise_reveal_top_m
+        cfg.late_noise_reveal_rank = args.late_noise_reveal_rank
+        cfg.late_noise_entropy_threshold = args.late_noise_entropy_threshold
     had_dblast_heads = (getattr(cfg, "dblast_num_categories", None) or 1) > 1
     if args.objective in DBLAST_TRAIN_OBJECTIVES:
         cfg.dblast_num_categories = args.dblast_k
@@ -383,6 +411,11 @@ def train(args):
         torch.nn.init.zeros_(model.noise_proj_diff.weight)
         log_main(is_main, "Noise conditioning: zero-initialized noise_proj_diff "
                           f"(reveal top-{args.noise_reveal_top_m}).")
+    if args.objective == "late-noise-eal" and not had_late_noise_adapter:
+        torch.nn.init.zeros_(model.late_noise_out_diff.weight)
+        log_main(is_main, "Late Noise Reveal: zero-initialized output adapter "
+                          f"(top-{args.late_noise_reveal_top_m}, "
+                          f"rank={args.late_noise_reveal_rank}).")
 
     if resume_dir is None:
         if args.objective in STAGE_TWO_OBJECTIVES:
@@ -397,6 +430,11 @@ def train(args):
             copy_diff_from_ar(model)
             log_main(is_main, "Warm-started diffusion twins from frozen AR weights.")
     n_train, n_total = freeze_to_diffusion(model)
+    if args.objective == "late-noise-eal":
+        # Preserve the tp-B draft exactly: train only the two late adapter matrices.
+        for name, param in model.named_parameters():
+            param.requires_grad = "late_noise_" in name
+        n_train = sum(int(param.requires_grad) for param in model.parameters())
     if args.fp32_master and not args.fsdp2:
         # fp32 master weights for the trainable projections. Forward/backward still run in
         # bf16: under autocast F.linear casts the weight on the fly (cached per autocast
@@ -468,6 +506,7 @@ def train(args):
         "accepted-length": "stage 2: negative accepted length (stochastic decoding)",
         "expected-rounds": "stage 2: expected verification rounds per token (multi-round)",
         "noise-eal": "stage 2: noise-conditioned drafting, EAL vs revealed laws",
+        "late-noise-eal": "stage 2: one-pass late noise logit adapter, gated EAL",
         "dblast-al": "stage-2 baseline: DBLAST (re-impl.), latent mixture + AL loss",
         "dblast-nll": "stage-2 baseline: DBLAST dependent NLL (DFlash+DS when K>1)",
         "lk": "stage-2 baseline: LK^alpha, -log acceptance per position",
@@ -620,7 +659,7 @@ def train(args):
                 frac_valid = anchor_valid.float().mean().item()
                 accepted_length_log = (
                     f" accepted_length={-loss_value:.4f}"
-                    if args.objective == "accepted-length" else ""
+                    if args.objective in ("accepted-length", "noise-eal", "late-noise-eal") else ""
                 )
                 if args.objective == "expected-rounds":
                     accepted_length_log = (
@@ -695,7 +734,8 @@ def parse_args():
     # Objective
     p.add_argument("--objective", type=str, default="kl",
                    choices=["kl", "ce", "accepted-length", "expected-rounds",
-                            "noise-eal", *DBLAST_TRAIN_OBJECTIVES, *BASELINE_OBJECTIVES],
+                            "noise-eal", "late-noise-eal",
+                            *DBLAST_TRAIN_OBJECTIVES, *BASELINE_OBJECTIVES],
                    help="kl = paper Eq. 7 (forward KL vs the frozen AR head). "
                         "ce = the hard-label arm ablated in Table 5. "
                         "accepted-length = stage-2 on-policy EAL from an existing "
@@ -709,6 +749,14 @@ def parse_args():
                         "tokens of the noise-free proposal (saved in the config and "
                         "used by generate()). Train on teacher rollouts at "
                         "--eal-temperature.")
+    p.add_argument("--late-noise-reveal-top-m", type=int, default=32,
+                   help="late-noise-eal: top-m support from the same diffusion pass; "
+                        "a low-rank adapter corrects its logits without a second pass.")
+    p.add_argument("--late-noise-reveal-rank", type=int, default=64,
+                   help="late-noise-eal: adapter rank (default 64).")
+    p.add_argument("--late-noise-entropy-threshold", type=float, default=0.0,
+                   help="late-noise-eal: reveal only positions with base entropy above "
+                        "this many nats. 0 reveals every position.")
     p.add_argument("--check-replicated-every", type=int, default=50,
                    help="With --fsdp2 and trainable root parameters (noise-eal, dblast-*): "
                         "every N optimizer steps, log the max difference of those "
@@ -807,7 +855,9 @@ def parse_args():
         raise ValueError("--kl-loss-decay-gamma must be >= 0 (0 disables the decay).")
     if args.kl_loss_decay_gamma > 0.0 and args.objective != "kl":
         raise ValueError("--kl-loss-decay-gamma only applies to --objective kl.")
-    if args.causal_drafting and args.objective in ("noise-eal", *DBLAST_TRAIN_OBJECTIVES):
+    if args.causal_drafting and args.objective in (
+        "noise-eal", "late-noise-eal", *DBLAST_TRAIN_OBJECTIVES
+    ):
         raise ValueError("--causal-drafting is the control for plain stage-2 objectives.")
     if args.objective in DBLAST_TRAIN_OBJECTIVES and (
         args.dblast_k < 1 or not 0.0 < args.dblast_tau < 1.0
@@ -815,6 +865,10 @@ def parse_args():
         raise ValueError("--dblast-k must be >= 1 and --dblast-tau in (0, 1).")
     if args.objective == "noise-eal" and args.noise_reveal_top_m < 1:
         raise ValueError("--noise-reveal-top-m must be >= 1.")
+    if args.objective == "late-noise-eal" and (
+        args.late_noise_reveal_top_m < 1 or args.late_noise_reveal_rank < 1
+    ):
+        raise ValueError("late noise top-m and rank must both be >= 1.")
     if args.eal_num_drafts < 1:
         raise ValueError("--eal-num-drafts must be >= 1.")
     if args.eal_estimator == "target-path" and args.eal_num_drafts != 1:

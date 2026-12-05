@@ -931,6 +931,94 @@ def fused_linear_conditioned_target_path(
 
 
 # ---------------------------------------------------------------------------------
+# Late Noise Reveal: the same target-path EAL with a low-rank logit adapter
+# ---------------------------------------------------------------------------------
+
+
+def _chunk_late_noise_survival(
+    lm_head_weight: torch.Tensor,
+    base_hidden: torch.Tensor,
+    features: torch.Tensor,
+    reveal_mask: torch.Tensor,
+    log_target: torch.Tensor,
+    labels: torch.Tensor,
+    prefix_mask: torch.Tensor,
+    in_weight: torch.Tensor,
+    out_weight: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor:
+    from src.late_noise import apply_late_noise_to_logits
+
+    base_logits = F.linear(base_hidden, lm_head_weight).float()
+    logits = apply_late_noise_to_logits(
+        base_logits, features, reveal_mask, in_weight, out_weight, lm_head_weight)
+    # Match generate(): temperature is applied AFTER the raw-logit adapter correction.
+    log_q = F.log_softmax(logits.float() / temperature, dim=-1).gather(
+        -1, labels.unsqueeze(-1)).squeeze(-1)
+    accept = torch.exp((log_q - log_target).clamp_max(0.0))
+    survival = torch.cumprod(accept, dim=-1) * prefix_mask.to(accept.dtype)
+    return -survival.sum()
+
+
+def fused_linear_late_noise_target_path(
+    lm_head_weight: torch.Tensor,
+    base_hidden: torch.Tensor,
+    features: torch.Tensor,
+    reveal_mask: torch.Tensor,
+    log_target: torch.Tensor,
+    labels: torch.Tensor,
+    in_weight: torch.Tensor,
+    out_weight: torch.Tensor,
+    block_size: int,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Target-path EAL for LNR, differentiating only the late logit adapter.
+
+    Disabled gate rows use base logits and the plain target law. Enabled rows add the
+    low-rank noise correction and use log p(x | G_S), computed by the dual pass.
+    """
+    num_positions = labels.shape[0]
+    if base_hidden.shape[0] != num_positions or features.shape[0] != num_positions:
+        raise ValueError("base hidden, features, and labels must align.")
+    if reveal_mask.shape != labels.shape or log_target.shape != labels.shape:
+        raise ValueError("reveal_mask and log_target must have labels' shape [N].")
+    if num_positions % block_size or block_size < 2 or chunk_size <= 0:
+        raise ValueError("positions must form whole blocks; block_size >= 2, chunks > 0.")
+    if not 0.0 < temperature < float("inf"):
+        raise ValueError("temperature must be finite and positive.")
+    depth = block_size - 1
+    num_blocks = num_positions // block_size
+
+    student = base_hidden.reshape(num_blocks, block_size, -1)[:, :-1]
+    noise = features.reshape(num_blocks, block_size, -1)[:, :-1]
+    enabled = reveal_mask.reshape(num_blocks, block_size)[:, :-1]
+    target = log_target.reshape(num_blocks, block_size)[:, :-1].float()
+    block_labels = labels.reshape(num_blocks, block_size)[:, :-1]
+    prefix_mask = (block_labels != ignore_index).to(torch.int64).cumprod(dim=-1).bool()
+    keep = prefix_mask.any(dim=-1)
+    if not keep.any():
+        return (in_weight.sum() + out_weight.sum()) * 0.0
+    student, noise = student[keep], noise[keep]
+    enabled, target = enabled[keep], target[keep]
+    prefix_mask = prefix_mask[keep]
+    block_labels = block_labels[keep].masked_fill(~prefix_mask, 0)
+    target = target.masked_fill(~prefix_mask, 0.0)
+    blocks_per_chunk = max(1, chunk_size // depth)
+    total = in_weight.new_zeros((), dtype=torch.float32)
+    for start in range(0, student.shape[0], blocks_per_chunk):
+        stop = min(start + blocks_per_chunk, student.shape[0])
+        total = total + checkpoint(
+            _chunk_late_noise_survival,
+            lm_head_weight, student[start:stop], noise[start:stop], enabled[start:stop],
+            target[start:stop], block_labels[start:stop], prefix_mask[start:stop],
+            in_weight, out_weight, temperature, use_reentrant=False,
+        )
+    return total / student.shape[0]
+
+
+# ---------------------------------------------------------------------------------
 # DBLAST (re-implementation, see src/dblast.py)
 # ---------------------------------------------------------------------------------
 
